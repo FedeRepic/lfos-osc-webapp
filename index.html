@@ -1,0 +1,432 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>LFO Cluster — Web OSC Controller</title>
+<style>
+  :root{
+    --bg:#111;
+    --panel:#171717;
+    --accent:#ffb54d;
+    --accent2:#50d2ff;
+    --text:#dfe6ee;
+    --muted:#7b8794;
+    --glass: rgba(255,255,255,0.03);
+  }
+  html,body{height:100%;margin:0;background:var(--bg);color:var(--text);font-family:Inter,system-ui,Segoe UI,Roboto,Helvetica,Arial; -webkit-font-smoothing:antialiased}
+  .app{display:grid;grid-template-columns:380px 1fr;gap:18px;padding:18px;box-sizing:border-box;height:100%}
+  .panel{
+    background:linear-gradient(180deg, rgba(255,255,255,0.02), transparent);
+    border-radius:12px;padding:14px;box-shadow:0 6px 18px rgba(0,0,0,0.6);min-height:0;display:flex;flex-direction:column;gap:12px
+  }
+  .left{width:380px}
+  h1{font-size:15px;margin:0;color:var(--text)}
+  .toprow{display:flex;align-items:center;gap:8px;justify-content:space-between}
+  .addr{display:flex;gap:6px;align-items:center}
+  .addr input{background:var(--glass);border:1px solid rgba(255,255,255,0.04);padding:8px;border-radius:8px;color:var(--text);width:140px}
+  .btn{background:linear-gradient(180deg, #2a2a2a, #1b1b1b);border-radius:8px;padding:8px 10px;border:1px solid rgba(255,255,255,0.03);cursor:pointer;color:var(--text)}
+  .canvas-wrap{flex:1;display:flex;align-items:center;justify-content:center}
+  canvas#circle{background:transparent;border-radius:10px}
+  .controls{display:flex;flex-direction:column;gap:8px}
+  .lfo-row{display:flex;align-items:center;gap:8px;padding:6px;border-radius:8px;background:rgba(255,255,255,0.01);border:1px solid rgba(255,255,255,0.02)}
+  .swatch{width:18px;height:18px;border-radius:50%}
+  .small{font-size:12px;color:var(--muted)}
+  .right-panel{display:grid;grid-template-rows:auto 1fr; gap:12px}
+  .wave-canvas{height:180px;border-radius:8px;background:linear-gradient(180deg, rgba(255,255,255,0.01), transparent);padding:8px}
+  .sliders{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+  label{font-size:12px;color:var(--muted)}
+  input[type="range"]{width:100%}
+  .footer{display:flex;gap:8px;align-items:center;justify-content:space-between;font-size:13px}
+  .checkbox{display:flex;align-items:center;gap:6px}
+  .muted{color:var(--muted)}
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="panel left">
+    <div class="toprow">
+      <h1>LFO Cluster — Web OSC</h1>
+      <div class="addr">
+        <input id="gwHost" placeholder="gateway host (ws://...)" value="ws://localhost:8081">
+        <input id="targetOsc" placeholder="OSC target IP:port" value="127.0.0.1:9000">
+        <button id="connectBtn" class="btn">Connect</button>
+      </div>
+    </div>
+
+    <div style="display:flex;gap:8px;align-items:center">
+      <div class="btn" id="playBtn">▶︎</div>
+      <div class="small muted">Global rate x</div>
+      <input id="globalRate" type="range" min="0.01" max="4" step="0.01" value="1" style="flex:1">
+      <div class="small" id="rateVal">1.00</div>
+    </div>
+
+    <div class="canvas-wrap" style="height:360px">
+      <canvas id="circle" width="320" height="320"></canvas>
+    </div>
+
+    <div class="controls" id="lfoControls" style="max-height:260px;overflow:auto">
+      <!-- LFO rows will be injected -->
+    </div>
+
+    <div class="footer">
+      <div class="muted">Drag the circle to spin; release velocity persists. Self-mod allowed.</div>
+      <div id="wsStatus" class="small muted">ws: disconnected</div>
+    </div>
+  </div>
+
+  <div class="panel right-panel">
+    <div>
+      <div style="display:flex;justify-content:space-between;align-items:center">
+        <div><strong>Wave Preview</strong> <span class="small muted" id="activeWave">sine</span></div>
+        <div class="checkbox"><input type="checkbox" id="sendValues" checked> <label for="sendValues">Send values</label></div>
+      </div>
+      <div class="wave-canvas">
+        <canvas id="wave" width="800" height="180" style="width:100%;height:100%"></canvas>
+      </div>
+    </div>
+
+    <div style="display:flex;gap:12px;align-items:flex-start">
+      <div style="flex:1">
+        <label>Global Bias</label>
+        <input id="globalBias" type="range" min="-1" max="1" step="0.001" value="0">
+      </div>
+      <div style="width:160px">
+        <label>Global Offset</label>
+        <input id="globalOffset" type="range" min="-1" max="1" step="0.001" value="0">
+      </div>
+    </div>
+
+    <div style="display:flex;gap:8px;align-items:center;justify-content:flex-end">
+      <div class="muted">Send rate (Hz) as OSC:</div>
+      <select id="sendFormat">
+        <option value="value">/lfo/N/value</option>
+        <option value="full">/lfo/N (rate,depth,bias,offset,value)</option>
+      </select>
+    </div>
+  </div>
+</div>
+
+<script>
+/*
+  LFO Cluster — single-file front-end
+  Sends JSON-OSC packets via WebSocket to gateway.
+  Gateway forwards to UDP OSC target.
+*/
+
+// ---- config ----
+const MAX_LFOS = 8;
+const colors = ["#ffab40","#50d2ff","#ffd166","#8ef8a4","#ff6b6b","#a58bff","#ffd2a6","#83c5be"];
+// ---- state ----
+let lfos = [];
+for(let i=0;i<MAX_LFOS;i++){
+  lfos.push({
+    enabled: i===0,
+    waveform: "sine",
+    rate: 0.5 + i*0.12,
+    phase: Math.random()*Math.PI*2,
+    depth: 0.8,
+    bias: 0,
+    offset: 0,
+    dir: 1,
+    selfMod: 0, // amount of self-modulation of rate (-1..1)
+    rotAngle: i*(Math.PI*2/MAX_LFOS),
+  });
+}
+
+let playing = false;
+let globalRate = 1;
+let ws = null;
+let sendValues = true;
+let lastTick = performance.now();
+let rotation = { angle:0, vel:0 }; // global rotation of circle
+let dragging = false;
+let lastMouse = null;
+let mouseVelSamples = [];
+const decay = 0.995; // rotation friction
+
+// ---- DOM ----
+const circle = document.getElementById('circle');
+const cctx = circle.getContext('2d');
+const wave = document.getElementById('wave');
+const wctx = wave.getContext('2d');
+const lfoControls = document.getElementById('lfoControls');
+const connectBtn = document.getElementById('connectBtn');
+const gwHostInput = document.getElementById('gwHost');
+const targetOscInput = document.getElementById('targetOsc');
+const wsStatus = document.getElementById('wsStatus');
+const playBtn = document.getElementById('playBtn');
+const globalRateEl = document.getElementById('globalRate');
+const rateVal = document.getElementById('rateVal');
+const sendValuesEl = document.getElementById('sendValues');
+const globalBiasEl = document.getElementById('globalBias');
+const globalOffsetEl = document.getElementById('globalOffset');
+const sendFormatEl = document.getElementById('sendFormat');
+const activeWave = document.getElementById('activeWave');
+
+// Build LFO controls UI
+function buildControls(){
+  lfoControls.innerHTML = '';
+  lfos.forEach((lfo, idx) => {
+    const row = document.createElement('div');
+    row.className = 'lfo-row';
+    row.innerHTML = `
+      <div style="display:flex;gap:8px;align-items:center;flex:1">
+        <div class="swatch" style="background:${colors[idx]}"></div>
+        <div style="flex:1">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <div><strong>LFO ${idx+1}</strong> <span class="small muted" id="wf-${idx}">${lfo.waveform}</span></div>
+            <div class="small muted">rate <span id="rate-${idx}">${lfo.rate.toFixed(2)}</span>Hz</div>
+          </div>
+          <div style="display:flex;gap:6px;align-items:center;margin-top:6px">
+            <select id="wave-${idx}">
+              <option value="sine">sine</option>
+              <option value="triangle">triangle</option>
+              <option value="saw">saw</option>
+              <option value="ramp">ramp</option>
+              <option value="square">square</option>
+            </select>
+            <input id="rateRange-${idx}" type="range" min="0.01" max="8" step="0.01" value="${lfo.rate}" style="flex:1">
+            <input id="depth-${idx}" type="range" min="0" max="1" step="0.01" value="${lfo.depth}" title="depth" style="width:88px">
+            <label class="checkbox" style="margin-left:6px"><input id="enable-${idx}" type="checkbox"> enable</label>
+          </div>
+          <div style="display:flex;gap:6px;align-items:center;margin-top:6px">
+            <label class="small muted">bias</label>
+            <input id="bias-${idx}" type="range" min="-1" max="1" step="0.001" value="${lfo.bias}" style="flex:1">
+            <label class="small muted">offset</label>
+            <input id="offset-${idx}" type="range" min="-1" max="1" step="0.001" value="${lfo.offset}" style="width:120px">
+          </div>
+          <div style="display:flex;gap:6px;align-items:center;margin-top:6px">
+            <label class="small muted">self-mod</label>
+            <input id="selfMod-${idx}" type="range" min="-1" max="1" step="0.01" value="${lfo.selfMod}" style="flex:1">
+            <button id="reset-${idx}" class="btn" style="width:56px">reset</button>
+          </div>
+        </div>
+      </div>
+    `;
+    lfoControls.appendChild(row);
+
+    // wire elements
+    document.getElementById(`wave-${idx}`).value = lfo.waveform;
+    document.getElementById(`enable-${idx}`).checked = lfo.enabled;
+    addListener(idx);
+  });
+}
+
+function addListener(idx){
+  const set = (k, v) => { lfos[idx][k] = v; };
+  document.getElementById(`wave-${idx}`).addEventListener('change', e=>{
+    set('waveform', e.target.value); document.getElementById(`wf-${idx}`).textContent = e.target.value; activeWave.textContent = e.target.value;
+  });
+  document.getElementById(`rateRange-${idx}`).addEventListener('input', e=>{
+    set('rate', parseFloat(e.target.value)); document.getElementById(`rate-${idx}`).textContent = lfos[idx].rate.toFixed(2);
+  });
+  document.getElementById(`depth-${idx}`).addEventListener('input', e=> set('depth', parseFloat(e.target.value)));
+  document.getElementById(`enable-${idx}`).addEventListener('change', e=> set('enabled', e.target.checked));
+  document.getElementById(`bias-${idx}`).addEventListener('input', e=> set('bias', parseFloat(e.target.value)));
+  document.getElementById(`offset-${idx}`).addEventListener('input', e=> set('offset', parseFloat(e.target.value)));
+  document.getElementById(`selfMod-${idx}`).addEventListener('input', e=> set('selfMod', parseFloat(e.target.value)));
+  document.getElementById(`reset-${idx}`).addEventListener('click', ()=>{
+    lfos[idx].phase = 0;
+    lfos[idx].selfMod = 0;
+    document.getElementById(`selfMod-${idx}`).value = 0;
+  });
+}
+
+// ---- draw circle UI ----
+function drawCircle(){
+  const ctx = cctx;
+  const w = circle.width, h = circle.height;
+  ctx.clearRect(0,0,w,h);
+  // background rings
+  const cx = w/2, cy = h/2;
+  ctx.save();
+  ctx.translate(cx,cy);
+  ctx.rotate(rotation.angle);
+  for(let r=40, i=0;i<5;i++, r+=28){
+    ctx.beginPath(); ctx.lineWidth = 2;
+    ctx.strokeStyle = `rgba(255,255,255,${0.02 + i*0.02})`;
+    ctx.arc(0,0,r,0,Math.PI*2); ctx.stroke();
+  }
+  // draw LFO points on ring
+  lfos.forEach((lfo, i) => {
+    const rad = 40 + (i%4)*28;
+    const ang = lfo.rotAngle;
+    const x = Math.cos(ang)*rad, y = Math.sin(ang)*rad;
+    ctx.beginPath();
+    ctx.fillStyle = lfo.enabled ? colors[i] : "rgba(255,255,255,0.06)";
+    ctx.arc(x,y,8,0,Math.PI*2); ctx.fill();
+    // little connector line
+    ctx.beginPath(); ctx.strokeStyle = "rgba(255,255,255,0.04)"; ctx.moveTo(0,0); ctx.lineTo(x,y); ctx.stroke();
+  });
+  ctx.restore();
+}
+
+// ---- waveform preview ----
+function sampleWave(waveform, phase){
+  // phase 0..1
+  if(waveform === 'sine') return Math.sin(phase*2*Math.PI);
+  if(waveform === 'triangle') return 1 - 4*Math.abs(((phase+0.75)%1)-0.5);
+  if(waveform === 'saw') return 2*(phase%1)-1;
+  if(waveform === 'ramp') return 1 - 2*(phase%1);
+  if(waveform === 'square') return phase%1 < 0.5 ? 1 : -1;
+  return Math.sin(phase*2*Math.PI);
+}
+
+function drawWave(){
+  const ctx = wctx;
+  const W = wave.width, H = wave.height;
+  ctx.clearRect(0,0,W,H);
+  ctx.lineWidth = 2;
+  // background grid
+  ctx.fillStyle = "rgba(255,255,255,0.01)";
+  ctx.fillRect(0,0,W,H);
+  ctx.strokeStyle = "rgba(255,255,255,0.03)";
+  ctx.beginPath(); ctx.moveTo(0,H/2); ctx.lineTo(W,H/2); ctx.stroke();
+
+  // draw each enabled LFO
+  lfos.forEach((lfo, idx) => {
+    if(!lfo.enabled) return;
+    ctx.beginPath();
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = colors[idx];
+    let steps = W;
+    for(let x=0;x<steps;x++){
+      const t = x/steps;
+      // sample phase offset using phase variable updated in step()
+      const val = sampleWave(lfo.waveform, (lfo.phase/(2*Math.PI) + t*lfo.rate*0.03) % 1);
+      const y = H/2 - (val * lfo.depth * (H*0.38));
+      if(x===0) ctx.moveTo(x,y); else ctx.lineTo(x,y);
+    }
+    ctx.stroke();
+  });
+}
+
+// ---- physics: rotation drag ----
+circle.addEventListener('pointerdown', e=>{
+  dragging = true; lastMouse = {x:e.clientX,y:e.clientY,t:performance.now()}; mouseVelSamples = [];
+  circle.setPointerCapture(e.pointerId);
+});
+window.addEventListener('pointermove', e=>{
+  if(!dragging) return;
+  const now = performance.now();
+  const dx = e.clientX - lastMouse.x;
+  const dy = e.clientY - lastMouse.y;
+  const cx = circle.getBoundingClientRect().left + circle.width/2;
+  const cy = circle.getBoundingClientRect().top + circle.height/2;
+  // compute angle from center
+  const a1 = Math.atan2(lastMouse.y - cy, lastMouse.x - cx);
+  const a2 = Math.atan2(e.clientY - cy, e.clientX - cx);
+  let da = a2 - a1;
+  if(da > Math.PI) da -= Math.PI*2;
+  if(da < -Math.PI) da += Math.PI*2;
+  rotation.angle += da;
+  mouseVelSamples.push({da, dt: now - lastMouse.t});
+  if(mouseVelSamples.length > 8) mouseVelSamples.shift();
+  lastMouse = {x: e.clientX, y: e.clientY, t: now};
+});
+window.addEventListener('pointerup', e=>{
+  if(!dragging) return;
+  dragging = false;
+  // compute average velocity
+  let sum = 0, sumt = 0;
+  for(const s of mouseVelSamples){ sum += s.da; sumt += s.dt; }
+  const avgVel = sumt > 0 ? (sum / (sumt / 1000)) : 0;
+  rotation.vel = avgVel * 0.8; // tune multiplier
+});
+
+// ---- animation / LFO engine ----
+function step(now){
+  const dt = (now - lastTick)/1000; lastTick = now;
+  // apply rotation physics
+  if(!dragging){
+    rotation.vel *= Math.pow(decay, dt * 60);
+    rotation.angle += rotation.vel * dt;
+    if(Math.abs(rotation.vel) < 1e-4) rotation.vel = 0;
+  }
+
+  // update each LFO
+  lfos.forEach((lfo, i) => {
+    // self-modulation: lfo.selfMod modulates rate by its own waveform value * selfMod
+    const baseRate = lfo.rate * globalRate;
+    const selfModHz = lfo.selfMod * (lfo.depth) * 2.0; // tune
+    let instantaneousRate = baseRate;
+    if(lfo.selfMod !== 0){
+      const selfVal = sampleWave(lfo.waveform, (lfo.phase/(2*Math.PI)) % 1); // -1..1
+      instantaneousRate += selfVal * selfModHz;
+      if(instantaneousRate < 0.001) instantaneousRate = 0.001;
+    }
+    // increment phase
+    lfo.phase += (instantaneousRate * 2*Math.PI) * dt * lfo.dir;
+    // wrap
+    if(lfo.phase > Math.PI*2) lfo.phase -= Math.PI*2;
+    if(lfo.phase < 0) lfo.phase += Math.PI*2;
+
+    // send OSC value periodically if enabled
+    if(sendValues && playing && lfo.enabled){
+      const raw = sampleWave(lfo.waveform, (lfo.phase/(2*Math.PI)) % 1);
+      const val = (raw * lfo.depth) + lfo.bias + parseFloat(globalBiasEl.value) + lfo.offset + parseFloat(globalOffsetEl.value);
+      // clamp -1..1
+      const out = Math.max(-1, Math.min(1, val));
+      const address = `/lfo/${i}/value`;
+      sendOsc(address, [out]);
+    }
+    // update visual rot angle slightly so they feel independent
+    lfo.rotAngle += 0.006 * instantaneousRate * (i%2?1:-1);
+  });
+
+  drawCircle();
+  drawWave();
+  requestAnimationFrame(step);
+}
+
+requestAnimationFrame((t)=>{ lastTick = t; requestAnimationFrame(step); });
+buildControls();
+
+// ---- WebSocket / OSC sending ----
+function connectWS(){
+  const host = gwHostInput.value.trim();
+  if(!host) return alert("Please enter gateway host as ws://host:port");
+  try{
+    ws = new WebSocket(host);
+    ws.onopen = ()=>{ wsStatus.textContent = 'ws: connected'; connectBtn.textContent = 'Disconnect'; sendGatewayConfig(); };
+    ws.onclose = ()=>{ wsStatus.textContent = 'ws: disconnected'; connectBtn.textContent = 'Connect'; ws=null; };
+    ws.onerror = (e)=>{ wsStatus.textContent = 'ws: error'; console.error(e); };
+    ws.onmessage = (m)=> {
+      // ethereal: process gateway messages if any
+      try{ const d = JSON.parse(m.data); if(d.status) wsStatus.textContent = 'ws: ' + d.status; }catch(e){}
+    };
+  }catch(err){ console.error(err); alert('Failed to open WebSocket: '+ err.message) }
+}
+
+function sendGatewayConfig(){
+  if(!ws) return;
+  const tgt = targetOscInput.value.trim();
+  ws.send(JSON.stringify({type:'config', target: tgt}));
+  wsStatus.textContent = "ws: config sent -> " + tgt;
+}
+
+connectBtn.addEventListener('click', ()=>{
+  if(ws){ ws.close(); ws = null; connectBtn.textContent = 'Connect'; wsStatus.textContent = 'ws: disconnected'; return; }
+  connectWS();
+});
+
+playBtn.addEventListener('click', ()=>{
+  playing = !playing; playBtn.textContent = playing ? '⏸' : '▶︎';
+});
+
+// send format: simple JSON packet representing an OSC message
+function sendOsc(address, args){
+  if(!ws || ws.readyState !== WebSocket.OPEN) return;
+  const msg = {type:'osc', address: address, args: args};
+  ws.send(JSON.stringify(msg));
+}
+
+// UI wiring
+globalRateEl.addEventListener('input', e=>{ globalRate = parseFloat(e.target.value); rateVal.textContent = globalRate.toFixed(2); });
+sendValuesEl.addEventListener('change', e=> sendValues = e.target.checked);
+globalBiasEl.addEventListener('input', ()=>{}); globalOffsetEl.addEventListener('input', ()=>{});
+sendFormatEl.addEventListener('change', ()=>{});
+</script>
+</body>
+</html>

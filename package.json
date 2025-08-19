@@ -1,0 +1,16 @@
+{
+  "name": "lfos-osc-webapp",
+  "version": "1.0.0",
+  "main": "ws-osc-gateway.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "description": "",
+  "dependencies": {
+    "osc": "^2.4.5",
+    "ws": "^8.18.3"
+  }
+}
